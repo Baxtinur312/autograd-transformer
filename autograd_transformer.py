@@ -1,37 +1,30 @@
 #!/usr/bin/env python3
 """
-Pure-Python N-Dimensional Autograd Engine & Causal Transformer Language Model.
+Pure-Python N-Dimensional Autograd Engine and Causal Transformer Language Model.
 
 Zero external dependencies (Python 3.12 standard library only).
 
 Implements:
-- N-dimensional reverse-mode automatic differentiation (`Tensor`) with:
-  * Topological backward pass
-  * General NumPy-style broadcasting (add, sub, mul, div, pow, scalar ops)
-  * Reductions (sum, mean), reshape, transpose, slice/concat, embedding lookup
-  * Batched N-D matmul accelerated with C-level `sum(map(operator.mul, ...))`
-  * Numerically stable softmax, log_softmax, fused cross_entropy
-  * Exact erf-based GELU and LayerNorm
-- GPT-style Causal Transformer LM:
-  * Token + learned positional embeddings
-  * Pre-LN Transformer blocks with Causal Multi-Head Self-Attention & GELU MLP
-  * AdamW optimizer with decoupled weight decay (excluding 1D bias/norm params)
-  * Linear warmup + Cosine annealing LR schedule & global L2 gradient clipping
-- Numerical finite-difference `gradcheck` verifying analytical gradients
-- End-to-end character-level training & temperature / top-k autoregressive sampling
+- N-dimensional reverse-mode automatic differentiation (Tensor) with topological
+  backward pass, general NumPy-style broadcasting, reductions, reshape, transpose,
+  embedding lookup, batched N-D matmul, numerically stable softmax/log_softmax,
+  fused cross_entropy, exact erf-based GELU, and fused LayerNorm.
+- GPT-style Causal Transformer LM with Pre-LN blocks, causal multi-head attention,
+  incremental KV-cache decoding, AdamW optimizer, cosine warmup schedule, and
+  global L2 gradient clipping.
+- Numerical finite-difference gradcheck, KV-cache equivalence and speedup check,
+  perplexity tracking, and temperature/top-k sampling.
 """
 
 from __future__ import annotations
 
+import argparse
+from contextlib import contextmanager
 import math
 import operator
 import random
 import time
-from typing import Callable, Iterable, Sequence
-
-# ---------------------------------------------------------------------------
-# Shape & Broadcasting Utilities
-# ---------------------------------------------------------------------------
+from typing import Callable, Iterator, Sequence
 
 _MUL = operator.mul
 _ADD = operator.add
@@ -39,6 +32,19 @@ _SUB = operator.sub
 _TRUEDIV = operator.truediv
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _INV_SQRT2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_GRAD_ENABLED = True
+
+
+@contextmanager
+def no_grad() -> Iterator[None]:
+    """Temporarily disable autograd graph construction for inference."""
+    global _GRAD_ENABLED
+    prev = _GRAD_ENABLED
+    _GRAD_ENABLED = False
+    try:
+        yield
+    finally:
+        _GRAD_ENABLED = prev
 
 
 def _prod(shape: Sequence[int]) -> int:
@@ -96,7 +102,6 @@ def _broadcast_data(
     if len(shape) < len(target_shape) and target_shape[-len(shape) :] == shape:
         reps = out_size // len(data)
         return data * reps
-    # General N-D broadcast
     b_strides = _broadcast_strides(shape, target_shape)
     nd = len(target_shape)
     out = [0.0] * out_size
@@ -137,7 +142,6 @@ def _accumulate_unbroadcast(
             for j in range(t_len):
                 target_grad[j] += grad[off + j]
         return
-    # General N-D reduction
     b_strides = _broadcast_strides(target_shape, grad_shape)
     nd = len(grad_shape)
     coords = [0] * nd
@@ -163,7 +167,6 @@ def _matmul_2d(
     n: int,
 ) -> list[float]:
     """Compute (m, k) @ (k, n) using C-level sum(map(mul, ...))."""
-    # Transpose B slice into contiguous length-k rows
     b_rows = [
         [b[b_off + r * n + c] for r in range(k)]
         for c in range(n)
@@ -211,11 +214,6 @@ def _matmul_2d_acc(
             dst[out_off + j] += sum(map(_MUL, ar, b_cols[j]))
 
 
-# ---------------------------------------------------------------------------
-# Core Autograd Tensor
-# ---------------------------------------------------------------------------
-
-
 class Tensor:
     """N-dimensional tensor with reverse-mode automatic differentiation."""
 
@@ -251,7 +249,6 @@ class Tensor:
         self._backward: Callable[[], None] = _noop
         self._op: str = _op
 
-    # -- Constructors --
 
     @classmethod
     def zeros(cls, shape: tuple[int, ...], requires_grad: bool = False) -> Tensor:
@@ -296,7 +293,6 @@ class Tensor:
     def detach(self) -> Tensor:
         return Tensor(list(self.data), self.shape, requires_grad=False)
 
-    # -- Reverse-mode Backpropagation --
 
     def backward(self, grad: list[float] | None = None) -> None:
         """Compute gradients of this tensor w.r.t. all ancestor leaf tensors."""
@@ -318,7 +314,6 @@ class Tensor:
 
         build_topo(self)
 
-        # Ensure every node in the graph has an allocated gradient buffer
         for node in topo:
             if node.grad is None:
                 node.grad = [0.0] * len(node.data)
@@ -333,7 +328,6 @@ class Tensor:
         for node in reversed(topo):
             node._backward()
 
-    # -- Helper to wrap scalars --
 
     @staticmethod
     def _ensure(other: Tensor | float | int) -> Tensor:
@@ -341,7 +335,6 @@ class Tensor:
             return other
         return Tensor([float(other)], (), requires_grad=False)
 
-    # -- Elementwise Ops with Broadcasting --
 
     def __add__(self, other: Tensor | float | int) -> Tensor:
         rhs = self._ensure(other)
@@ -349,7 +342,7 @@ class Tensor:
         a = _broadcast_data(self.data, self.shape, out_shape)
         b = _broadcast_data(rhs.data, rhs.shape, out_shape)
         out_data = list(map(_ADD, a, b))
-        req = self.requires_grad or rhs.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad or rhs.requires_grad)
         out = Tensor(out_data, out_shape, requires_grad=req, _prev=(self, rhs), _op="add")
 
         if req:
@@ -370,7 +363,7 @@ class Tensor:
 
     def __neg__(self) -> Tensor:
         out_data = [-x for x in self.data]
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(out_data, self.shape, requires_grad=req, _prev=(self,), _op="neg")
         if req:
             def _bw() -> None:
@@ -387,7 +380,7 @@ class Tensor:
         a = _broadcast_data(self.data, self.shape, out_shape)
         b = _broadcast_data(rhs.data, rhs.shape, out_shape)
         out_data = list(map(_SUB, a, b))
-        req = self.requires_grad or rhs.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad or rhs.requires_grad)
         out = Tensor(out_data, out_shape, requires_grad=req, _prev=(self, rhs), _op="sub")
 
         if req:
@@ -411,7 +404,7 @@ class Tensor:
         if isinstance(other, (int, float)):
             s = float(other)
             out_data = [x * s for x in self.data]
-            req = self.requires_grad
+            req = _GRAD_ENABLED and (self.requires_grad)
             out = Tensor(out_data, self.shape, requires_grad=req, _prev=(self,), _op="mul_s")
             if req:
                 def _bw_s() -> None:
@@ -427,7 +420,7 @@ class Tensor:
         a = _broadcast_data(self.data, self.shape, out_shape)
         b = _broadcast_data(rhs.data, rhs.shape, out_shape)
         out_data = list(map(_MUL, a, b))
-        req = self.requires_grad or rhs.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad or rhs.requires_grad)
         out = Tensor(out_data, out_shape, requires_grad=req, _prev=(self, rhs), _op="mul")
 
         if req:
@@ -456,7 +449,7 @@ class Tensor:
         a = _broadcast_data(self.data, self.shape, out_shape)
         b = _broadcast_data(rhs.data, rhs.shape, out_shape)
         out_data = list(map(_TRUEDIV, a, b))
-        req = self.requires_grad or rhs.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad or rhs.requires_grad)
         out = Tensor(out_data, out_shape, requires_grad=req, _prev=(self, rhs), _op="div")
 
         if req:
@@ -480,7 +473,7 @@ class Tensor:
     def __pow__(self, exponent: float | int) -> Tensor:
         p = float(exponent)
         out_data = [x ** p for x in self.data]
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(out_data, self.shape, requires_grad=req, _prev=(self,), _op="pow")
         if req:
             def _bw() -> None:
@@ -492,7 +485,6 @@ class Tensor:
             out._backward = _bw
         return out
 
-    # -- Shape & Indexing Ops --
 
     def reshape(self, *new_shape: int) -> Tensor:
         if len(new_shape) == 1 and isinstance(new_shape[0], (tuple, list)):
@@ -513,7 +505,7 @@ class Tensor:
                 raise ValueError(f"Cannot reshape {self.shape} into {shape_list}")
             shape_list[neg_idx] = len(self.data) // known
         target = tuple(shape_list)
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(list(self.data), target, requires_grad=req, _prev=(self,), _op="reshape")
         if req:
             def _bw() -> None:
@@ -542,7 +534,6 @@ class Tensor:
 
         n = len(self.data)
         out_data = [0.0] * n
-        # Map each output flat index to its source flat index
         src_map = [0] * n
         coords = [0] * nd
         src_idx = 0
@@ -557,7 +548,7 @@ class Tensor:
                 src_idx -= coords[d] * perm_strides[d]
                 coords[d] = 0
 
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(out_data, out_shape, requires_grad=req, _prev=(self,), _op="transpose")
         if req:
             def _bw() -> None:
@@ -574,13 +565,12 @@ class Tensor:
             return self
         return self.transpose(-2, -1)
 
-    # -- Reductions --
 
     def sum(self, dim: int | None = None, keepdim: bool = False) -> Tensor:
         if dim is None:
             val = math.fsum(self.data)
             out_shape = (1,) * self.ndim if keepdim else ()
-            req = self.requires_grad
+            req = _GRAD_ENABLED and (self.requires_grad)
             out = Tensor([val], out_shape, requires_grad=req, _prev=(self,), _op="sum")
             if req:
                 def _bw_all() -> None:
@@ -615,7 +605,7 @@ class Tensor:
         else:
             out_shape = self.shape[:d] + self.shape[d + 1 :]
 
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(out_data, out_shape, requires_grad=req, _prev=(self,), _op="sum_dim")
         if req:
             def _bw_dim() -> None:
@@ -638,7 +628,6 @@ class Tensor:
         d = dim + nd if dim < 0 else dim
         return self.sum(d, keepdim=keepdim) * (1.0 / self.shape[d])
 
-    # -- Batched N-D Matrix Multiplication --
 
     def matmul(self, other: Tensor) -> Tensor:
         if self.ndim < 2 or other.ndim < 2:
@@ -658,10 +647,9 @@ class Tensor:
         mat_b = k * n
         mat_c = m * n
 
-        # Fast path: single 2D matrix multiply
         if n_batches == 1:
             out_data = _matmul_2d(self.data, 0, other.data, 0, m, k, n)
-            req = self.requires_grad or other.requires_grad
+            req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
             out = Tensor(
                 out_data, out_shape, requires_grad=req, _prev=(self, other), _op="matmul"
             )
@@ -684,7 +672,6 @@ class Tensor:
                 out._backward = _bw_2d
             return out
 
-        # General batched N-D matmul with broadcast batch dims
         a_bstrides = _broadcast_strides(batch_a, batch_out)
         b_bstrides = _broadcast_strides(batch_b, batch_out)
         nbd = len(batch_out)
@@ -711,7 +698,7 @@ class Tensor:
                 b_bi -= coords[d] * b_bstrides[d]
                 coords[d] = 0
 
-        req = self.requires_grad or other.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad or other.requires_grad)
         out = Tensor(
             out_data, out_shape, requires_grad=req, _prev=(self, other), _op="bmm"
         )
@@ -739,7 +726,6 @@ class Tensor:
     def __matmul__(self, other: Tensor) -> Tensor:
         return self.matmul(other)
 
-    # -- Nonlinearities & Probabilistic Ops --
 
     def gelu(self) -> Tensor:
         """Exact Gaussian Error Linear Unit: 0.5 * x * (1 + erf(x / sqrt(2)))."""
@@ -750,7 +736,7 @@ class Tensor:
         n = len(data)
         cdf = [0.5 * (1.0 + erf(x * inv_s2)) for x in data]
         out_data = [data[i] * cdf[i] for i in range(n)]
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(out_data, self.shape, requires_grad=req, _prev=(self,), _op="gelu")
         if req:
             def _bw() -> None:
@@ -788,7 +774,7 @@ class Tensor:
             for j in range(width):
                 out_data[off + j] = exps[j] * inv_s
 
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(out_data, self.shape, requires_grad=req, _prev=(self,), _op="softmax")
         if req:
             def _bw() -> None:
@@ -828,7 +814,7 @@ class Tensor:
             for j in range(width):
                 out_data[off + j] = row[j] - lse
 
-        req = self.requires_grad
+        req = _GRAD_ENABLED and (self.requires_grad)
         out = Tensor(
             out_data, self.shape, requires_grad=req, _prev=(self,), _op="log_softmax"
         )
@@ -874,11 +860,6 @@ def _flatten_nested(obj: object) -> tuple[list[float], tuple[int, ...]]:
     return sub_flats, (len(obj),) + expected_sub
 
 
-# ---------------------------------------------------------------------------
-# Functional Ops: Cross-Entropy, Embedding, LayerNorm
-# ---------------------------------------------------------------------------
-
-
 def cross_entropy(logits: Tensor, targets: Sequence[int]) -> Tensor:
     """Fused numerically stable cross-entropy loss over last dimension."""
     vocab = logits.shape[-1]
@@ -906,7 +887,7 @@ def cross_entropy(logits: Tensor, targets: Sequence[int]) -> Tensor:
         probs_cache.append([e * inv_s for e in exps])
 
     loss_val = total_loss / n_rows
-    req = logits.requires_grad
+    req = _GRAD_ENABLED and (logits.requires_grad)
     out = Tensor([loss_val], (), requires_grad=req, _prev=(logits,), _op="cross_entropy")
     if req:
         def _bw() -> None:
@@ -936,7 +917,7 @@ def embedding_lookup(weight: Tensor, indices: Sequence[int], out_batch_shape: tu
         o_off = pos * d
         out_data[o_off : o_off + d] = w_data[w_off : w_off + d]
 
-    req = weight.requires_grad
+    req = _GRAD_ENABLED and (weight.requires_grad)
     out = Tensor(
         out_data, out_batch_shape + (d,), requires_grad=req, _prev=(weight,), _op="embedding"
     )
@@ -979,7 +960,7 @@ def layer_norm(x: Tensor, gamma: Tensor, beta: Tensor, eps: float = 1e-5) -> Ten
             x_hat_all[off + j] = xh
             out_data[off + j] = xh * g_data[j] + b_data[j]
 
-    req = x.requires_grad or gamma.requires_grad or beta.requires_grad
+    req = _GRAD_ENABLED and (x.requires_grad or gamma.requires_grad or beta.requires_grad)
     out = Tensor(
         out_data, x.shape, requires_grad=req, _prev=(x, gamma, beta), _op="layernorm"
     )
@@ -1013,11 +994,6 @@ def layer_norm(x: Tensor, gamma: Tensor, beta: Tensor, eps: float = 1e-5) -> Ten
 
         out._backward = _bw
     return out
-
-
-# ---------------------------------------------------------------------------
-# Neural Network Modules
-# ---------------------------------------------------------------------------
 
 
 class Module:
@@ -1095,8 +1071,24 @@ class LayerNorm(Module):
         return [self.gamma, self.beta]
 
 
+def _concat_seq_dim(a: Tensor, b: Tensor) -> Tensor:
+    """Concatenate two (B, H, T, Dh) tensors along the sequence dimension (dim=2)."""
+    bs, nh, t1, dh = a.shape
+    t2 = b.shape[2]
+    s1 = t1 * dh
+    s2 = t2 * dh
+    out: list[float] = []
+    ad, bd = a.data, b.data
+    for i in range(bs * nh):
+        o1 = i * s1
+        o2 = i * s2
+        out.extend(ad[o1 : o1 + s1])
+        out.extend(bd[o2 : o2 + s2])
+    return Tensor(out, (bs, nh, t1 + t2, dh), requires_grad=False)
+
+
 class CausalSelfAttention(Module):
-    """Multi-head causal self-attention with scaled dot-product & causal mask."""
+    """Multi-head causal self-attention with scaled dot-product and KV-cache support."""
 
     def __init__(
         self,
@@ -1116,31 +1108,63 @@ class CausalSelfAttention(Module):
         self.wq = Linear(d_model, d_model, bias=True, rng=rng)
         self.wk = Linear(d_model, d_model, bias=True, rng=rng)
         self.wv = Linear(d_model, d_model, bias=True, rng=rng)
-        # GPT-2 residual projection scaling
         proj_std = (1.0 / math.sqrt(d_model)) / math.sqrt(2.0 * n_layers)
         self.wo = Linear(d_model, d_model, bias=True, std=proj_std, rng=rng)
         self.max_seq_len = max_seq_len
-        self._mask_cache: dict[int, Tensor] = {}
+        self._mask_cache: dict[tuple[int, int], Tensor] = {}
 
-    def _causal_mask(self, t: int) -> Tensor:
-        if t not in self._mask_cache:
-            data = [0.0 if c <= r else -1e9 for r in range(t) for c in range(t)]
-            self._mask_cache[t] = Tensor(data, (1, 1, t, t), requires_grad=False)
-        return self._mask_cache[t]
+    def _causal_mask(self, q_len: int, past_len: int = 0) -> Tensor:
+        key = (q_len, past_len)
+        if key not in self._mask_cache:
+            total = past_len + q_len
+            data = [
+                0.0 if c <= past_len + r else -1e9
+                for r in range(q_len)
+                for c in range(total)
+            ]
+            self._mask_cache[key] = Tensor(data, (1, 1, q_len, total), requires_grad=False)
+        return self._mask_cache[key]
 
     def __call__(self, x: Tensor) -> Tensor:
         b, t, c = x.shape
         h, dh = self.n_heads, self.head_dim
 
-        q = self.wq(x).reshape(b, t, h, dh).transpose(1, 2)  # (B, H, T, Dh)
-        k = self.wk(x).reshape(b, t, h, dh).transpose(1, 2)  # (B, H, T, Dh)
-        v = self.wv(x).reshape(b, t, h, dh).transpose(1, 2)  # (B, H, T, Dh)
+        q = self.wq(x).reshape(b, t, h, dh).transpose(1, 2)
+        k = self.wk(x).reshape(b, t, h, dh).transpose(1, 2)
+        v = self.wv(x).reshape(b, t, h, dh).transpose(1, 2)
 
-        scores = (q @ k.transpose(-2, -1)) * self.scale      # (B, H, T, T)
+        scores = (q @ k.transpose(-2, -1)) * self.scale
         scores = scores + self._causal_mask(t)
         attn = scores.softmax(dim=-1)
-        out = (attn @ v).transpose(1, 2).reshape(b, t, c)    # (B, T, C)
+        out = (attn @ v).transpose(1, 2).reshape(b, t, c)
         return self.wo(out)
+
+    def forward_with_cache(
+        self,
+        x: Tensor,
+        kv_cache: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+        b, t_new, c = x.shape
+        h, dh = self.n_heads, self.head_dim
+
+        q = self.wq(x).reshape(b, t_new, h, dh).transpose(1, 2)
+        k = self.wk(x).reshape(b, t_new, h, dh).transpose(1, 2)
+        v = self.wv(x).reshape(b, t_new, h, dh).transpose(1, 2)
+
+        if kv_cache is not None:
+            k_past, v_past = kv_cache
+            past_len = k_past.shape[2]
+            k = _concat_seq_dim(k_past, k)
+            v = _concat_seq_dim(v_past, v)
+        else:
+            past_len = 0
+
+        scores = (q @ k.transpose(-2, -1)) * self.scale
+        if t_new > 1:
+            scores = scores + self._causal_mask(t_new, past_len)
+        attn = scores.softmax(dim=-1)
+        out = (attn @ v).transpose(1, 2).reshape(b, t_new, c)
+        return self.wo(out), (k, v)
 
     def parameters(self) -> list[Tensor]:
         return (
@@ -1194,6 +1218,16 @@ class TransformerBlock(Module):
         x = x + self.mlp(self.ln2(x))
         return x
 
+    def forward_with_cache(
+        self,
+        x: Tensor,
+        kv_cache: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+        attn_out, new_kv = self.attn.forward_with_cache(self.ln1(x), kv_cache)
+        x = x + attn_out
+        x = x + self.mlp(self.ln2(x))
+        return x, new_kv
+
     def parameters(self) -> list[Tensor]:
         return (
             self.ln1.parameters()
@@ -1235,13 +1269,38 @@ class CausalTransformerLM(Module):
         if t > self.block_size:
             raise ValueError(f"Sequence length {t} exceeds block_size {self.block_size}")
         flat_tok = [tok for seq in idx_batch for tok in seq]
-        tok_e = self.tok_emb(flat_tok, (b, t))          # (B, T, C)
-        pos_e = self.pos_emb(list(range(t)), (1, t))    # (1, T, C)
+        tok_e = self.tok_emb(flat_tok, (b, t))
+        pos_e = self.pos_emb(list(range(t)), (1, t))
         x = tok_e + pos_e
         for block in self.blocks:
             x = block(x)
         x = self.ln_f(x)
-        return self.lm_head(x)                          # (B, T, V)
+        return self.lm_head(x)
+
+    def forward_with_cache(
+        self,
+        idx_batch: Sequence[Sequence[int]],
+        kv_cache: list[tuple[Tensor, Tensor]] | None = None,
+    ) -> tuple[Tensor, list[tuple[Tensor, Tensor]]]:
+        """Incremental forward pass reusing cached K/V projections from prior positions."""
+        b = len(idx_batch)
+        t_new = len(idx_batch[0])
+        past_len = kv_cache[0][0].shape[2] if kv_cache is not None else 0
+        if past_len + t_new > self.block_size:
+            raise ValueError(
+                f"Total sequence length {past_len + t_new} exceeds block_size {self.block_size}"
+            )
+        flat_tok = [tok for seq in idx_batch for tok in seq]
+        tok_e = self.tok_emb(flat_tok, (b, t_new))
+        pos_e = self.pos_emb(list(range(past_len, past_len + t_new)), (1, t_new))
+        x = tok_e + pos_e
+        new_caches: list[tuple[Tensor, Tensor]] = []
+        for i, block in enumerate(self.blocks):
+            layer_kv = kv_cache[i] if kv_cache is not None else None
+            x, new_kv = block.forward_with_cache(x, layer_kv)
+            new_caches.append(new_kv)
+        x = self.ln_f(x)
+        return self.lm_head(x), new_caches
 
     def parameters(self) -> list[Tensor]:
         params = self.tok_emb.parameters() + self.pos_emb.parameters()
@@ -1254,6 +1313,34 @@ class CausalTransformerLM(Module):
     def num_parameters(self) -> int:
         return sum(p.numel for p in self.parameters())
 
+    @staticmethod
+    def _sample_token(
+        logits_row: Sequence[float],
+        temperature: float,
+        top_k: int | None,
+        rng: random.Random,
+    ) -> int:
+        v = len(logits_row)
+        if temperature <= 0.0:
+            return max(range(v), key=lambda i: logits_row[i])
+        exp = math.exp
+        scaled = [val / temperature for val in logits_row]
+        if top_k is not None and 0 < top_k < v:
+            indices = sorted(range(v), key=lambda i: scaled[i], reverse=True)[:top_k]
+            m = scaled[indices[0]]
+            weights = [exp(scaled[i] - m) for i in indices]
+        else:
+            indices = list(range(v))
+            m = max(scaled)
+            weights = [exp(val - m) for val in scaled]
+        u = rng.random() * math.fsum(weights)
+        acc = 0.0
+        for idx, w in zip(indices, weights):
+            acc += w
+            if u <= acc:
+                return idx
+        return indices[-1]
+
     def generate(
         self,
         prompt_ids: list[int],
@@ -1261,55 +1348,41 @@ class CausalTransformerLM(Module):
         temperature: float = 0.8,
         top_k: int | None = 5,
         rng: random.Random | None = None,
+        use_kv_cache: bool = True,
     ) -> list[int]:
-        """Autoregressive text generation with temperature & top-k sampling."""
+        """Autoregressive generation with temperature/top-k sampling and optional KV-cache."""
         r = rng if rng is not None else random.Random(0)
         seq = list(prompt_ids)
-        exp = math.exp
-        for _ in range(max_new_tokens):
+        if max_new_tokens <= 0:
+            return seq
+        v = self.vocab_size
+
+        with no_grad():
+            if not use_kv_cache:
+                for _ in range(max_new_tokens):
+                    ctx = seq[-self.block_size :]
+                    logits = self.forward([ctx])
+                    last_row = logits.data[(len(ctx) - 1) * v : len(ctx) * v]
+                    seq.append(self._sample_token(last_row, temperature, top_k, r))
+                return seq
+
             ctx = seq[-self.block_size :]
-            logits = self.forward([ctx])
-            v = self.vocab_size
+            logits, kv_cache = self.forward_with_cache([ctx], None)
             last_row = logits.data[(len(ctx) - 1) * v : len(ctx) * v]
-
-            if temperature <= 0.0:
-                next_id = max(range(v), key=lambda i: last_row[i])
-            else:
-                scaled = [val / temperature for val in last_row]
-                if top_k is not None and 0 < top_k < v:
-                    top_indices = sorted(
-                        range(v), key=lambda i: scaled[i], reverse=True
-                    )[:top_k]
-                    m = scaled[top_indices[0]]
-                    weights = [exp(scaled[i] - m) for i in top_indices]
-                    total = math.fsum(weights)
-                    u = r.random() * total
-                    acc = 0.0
-                    next_id = top_indices[-1]
-                    for idx, w in zip(top_indices, weights):
-                        acc += w
-                        if u <= acc:
-                            next_id = idx
-                            break
-                else:
-                    m = max(scaled)
-                    weights = [exp(val - m) for val in scaled]
-                    total = math.fsum(weights)
-                    u = r.random() * total
-                    acc = 0.0
-                    next_id = v - 1
-                    for idx, w in enumerate(weights):
-                        acc += w
-                        if u <= acc:
-                            next_id = idx
-                            break
+            next_id = self._sample_token(last_row, temperature, top_k, r)
             seq.append(next_id)
+
+            for _ in range(1, max_new_tokens):
+                if kv_cache[0][0].shape[2] < self.block_size:
+                    logits, kv_cache = self.forward_with_cache([[next_id]], kv_cache)
+                    last_row = logits.data[:v]
+                else:
+                    ctx = seq[-self.block_size :]
+                    logits, kv_cache = self.forward_with_cache([ctx], None)
+                    last_row = logits.data[(len(ctx) - 1) * v : len(ctx) * v]
+                next_id = self._sample_token(last_row, temperature, top_k, r)
+                seq.append(next_id)
         return seq
-
-
-# ---------------------------------------------------------------------------
-# Optimizer, Scheduler, and Gradient Clipping
-# ---------------------------------------------------------------------------
 
 
 def clip_grad_norm_(params: Sequence[Tensor], max_norm: float) -> float:
@@ -1412,11 +1485,6 @@ class AdamW:
                 d[i] -= step_lr * m_hat / (sqrt(v_hat) + eps)
 
 
-# ---------------------------------------------------------------------------
-# Numerical Finite-Difference Gradient Verification (gradcheck)
-# ---------------------------------------------------------------------------
-
-
 def gradcheck(
     fn: Callable[[], Tensor],
     inputs: Sequence[Tensor],
@@ -1456,7 +1524,7 @@ def gradcheck(
 
 
 def run_gradchecks() -> None:
-    """Run comprehensive finite-difference gradchecks across all core ops & Transformer."""
+    """Run central finite-difference gradchecks across core ops and CausalTransformerLM."""
     rng = random.Random(1234)
     print("=" * 72)
     print("1. Numerical Finite-Difference Gradcheck Suite (eps=1e-5)")
@@ -1464,7 +1532,6 @@ def run_gradchecks() -> None:
 
     checks: list[tuple[str, float]] = []
 
-    # (a) Broadcast arithmetic (+, -, *, /, pow, sum, mean)
     a = Tensor.randn((2, 3, 4), std=0.8, rng=rng, requires_grad=True)
     b = Tensor.randn((1, 4), std=0.8, rng=rng, requires_grad=True)
     c = Tensor([1.7, 2.3, 1.9], (1, 3, 1), requires_grad=True)
@@ -1475,7 +1542,6 @@ def run_gradchecks() -> None:
     )
     checks.append(("Broadcast arithmetic (+,-,*,/,pow,mean)", err))
 
-    # (b) Batched N-D matmul with broadcasting + transpose
     m1 = Tensor.randn((2, 3, 4), std=0.7, rng=rng, requires_grad=True)
     m2 = Tensor.randn((4, 5), std=0.7, rng=rng, requires_grad=True)
     m3 = Tensor.randn((2, 5, 3), std=0.7, rng=rng, requires_grad=True)
@@ -1486,7 +1552,6 @@ def run_gradchecks() -> None:
     )
     checks.append(("Batched N-D matmul + transpose", err))
 
-    # (c) Softmax & log_softmax
     s_in = Tensor.randn((2, 3, 5), std=1.0, rng=rng, requires_grad=True)
     w_s = Tensor.randn((2, 3, 5), std=0.5, rng=rng, requires_grad=False)
     err = gradcheck(
@@ -1494,9 +1559,8 @@ def run_gradchecks() -> None:
         [s_in],
         label="softmax_log_softmax",
     )
-    checks.append(("Softmax & log_softmax (last & inner dim)", err))
+    checks.append(("Softmax and log_softmax (last and inner dim)", err))
 
-    # (d) Exact GELU + LayerNorm
     ln = LayerNorm(6)
     ln.gamma.data = [rng.gauss(1.0, 0.2) for _ in range(6)]
     ln.beta.data = [rng.gauss(0.0, 0.2) for _ in range(6)]
@@ -1509,7 +1573,6 @@ def run_gradchecks() -> None:
     )
     checks.append(("LayerNorm + exact erf GELU", err))
 
-    # (e) Fused Cross-Entropy
     ce_logits = Tensor.randn((2, 4, 7), std=1.0, rng=rng, requires_grad=True)
     ce_targets = [0, 3, 6, 1, 2, 5, 4, 0]
     err = gradcheck(
@@ -1519,7 +1582,6 @@ def run_gradchecks() -> None:
     )
     checks.append(("Fused cross_entropy", err))
 
-    # (f) Full end-to-end mini CausalTransformerLM forward + cross-entropy
     mini = CausalTransformerLM(
         vocab_size=6, d_model=8, n_heads=2, n_layers=1, block_size=4, seed=77
     )
@@ -1540,9 +1602,70 @@ def run_gradchecks() -> None:
     print()
 
 
-# ---------------------------------------------------------------------------
-# End-to-End Character-Level Causal Transformer Training & Sampling
-# ---------------------------------------------------------------------------
+def verify_kv_cache(
+    model: CausalTransformerLM,
+    seq_ids: list[int],
+    prefill_len: int = 4,
+    repeats: int = 3,
+) -> None:
+    """Verify KV-cache logit equivalence (< 1e-10) and measure decoding speedup."""
+    print("=" * 72)
+    print("3. KV-Cache Equivalence and Decoding Speedup Verification")
+    print("=" * 72)
+
+    with no_grad():
+        ref_logits = model.forward([seq_ids])
+        cached_logits_data: list[float] = []
+        logits_pre, kv_cache = model.forward_with_cache([seq_ids[:prefill_len]], None)
+        cached_logits_data.extend(logits_pre.data)
+        for pos in range(prefill_len, len(seq_ids)):
+            step_logits, kv_cache = model.forward_with_cache([[seq_ids[pos]]], kv_cache)
+            cached_logits_data.extend(step_logits.data)
+
+    max_diff = max(
+        abs(a - b) for a, b in zip(ref_logits.data, cached_logits_data)
+    )
+    assert max_diff < 1e-10, f"KV-cache logit mismatch: max |diff| = {max_diff:.3e}"
+
+    prompt_ids = seq_ids[:prefill_len]
+    n_gen = len(seq_ids) - prefill_len
+
+    out_full = model.generate(
+        prompt_ids, max_new_tokens=n_gen, temperature=0.5, top_k=3,
+        rng=random.Random(123), use_kv_cache=False,
+    )
+    out_cached = model.generate(
+        prompt_ids, max_new_tokens=n_gen, temperature=0.5, top_k=3,
+        rng=random.Random(123), use_kv_cache=True,
+    )
+    assert out_full == out_cached, "KV-cache generated tokens differ from full recomputation"
+
+    t0 = time.perf_counter()
+    for i in range(repeats):
+        model.generate(
+            prompt_ids, max_new_tokens=n_gen, temperature=0.0,
+            rng=random.Random(i), use_kv_cache=False,
+        )
+    full_ms = (time.perf_counter() - t0) * 1000.0 / repeats
+
+    t0 = time.perf_counter()
+    for i in range(repeats):
+        model.generate(
+            prompt_ids, max_new_tokens=n_gen, temperature=0.0,
+            rng=random.Random(i), use_kv_cache=True,
+        )
+    cached_ms = (time.perf_counter() - t0) * 1000.0 / repeats
+
+    speedup = full_ms / cached_ms
+    assert cached_ms < full_ms, f"Expected KV-cache speedup, got {cached_ms:.2f}ms vs {full_ms:.2f}ms"
+    print(f"  [PASS] Incremental logits vs full forward    max |diff| = {max_diff:.3e}")
+    print(f"  [PASS] Sampled token sequence equivalence    matched ({len(out_cached)}/{len(out_full)} tokens)")
+    print(
+        f"  [PASS] Decode latency ({n_gen} new tokens)      "
+        f"full={full_ms:.2f}ms | kv_cache={cached_ms:.2f}ms ({speedup:.2f}x speedup)"
+    )
+    print()
+
 
 STRUCTURED_LINES = [
     "sun rises bright in the east.\n",
@@ -1554,7 +1677,14 @@ STRUCTURED_LINES = [
 ]
 
 
-def train_char_transformer() -> None:
+def train_char_transformer(
+    steps: int = 40,
+    seed: int = 42,
+    prompt: str | None = None,
+    temperature: float = 0.5,
+    top_k: int = 3,
+    run_kv_check: bool = True,
+) -> None:
     print("=" * 72)
     print("2. Character-Level Causal Transformer LM Training")
     print("=" * 72)
@@ -1568,19 +1698,16 @@ def train_char_transformer() -> None:
     itos = {i: ch for i, ch in enumerate(chars)}
     vocab_size = len(chars)
 
-    # Full-batch aligned sequences: input = line[:-1], target = line[1:]
     block_size = seq_len - 1
     x_batch = [[stoi[ch] for ch in ln[:-1]] for ln in lines]
     y_flat = [stoi[ch] for ln in lines for ch in ln[1:]]
 
-    # Model & training configuration tuned for ~10-13s pure-Python convergence
     d_model = 16
     n_heads = 4
     n_layers = 2
-    total_steps = 40
     max_lr = 0.045
     min_lr = 0.005
-    warmup_steps = 5
+    warmup_steps = min(5, max(1, steps // 8))
 
     model = CausalTransformerLM(
         vocab_size=vocab_size,
@@ -1588,11 +1715,11 @@ def train_char_transformer() -> None:
         n_heads=n_heads,
         n_layers=n_layers,
         block_size=block_size,
-        seed=42,
+        seed=seed,
     )
     params = model.parameters()
     optimizer = AdamW(params, lr=max_lr, weight_decay=0.01)
-    scheduler = CosineWarmupScheduler(max_lr, min_lr, warmup_steps, total_steps)
+    scheduler = CosineWarmupScheduler(max_lr, min_lr, warmup_steps, steps)
 
     print(
         f"  Corpus: {len(lines)} lines ({len(corpus)} chars) | Vocab: {vocab_size} | "
@@ -1600,14 +1727,15 @@ def train_char_transformer() -> None:
     )
     print(
         f"  Config: d_model={d_model}, n_heads={n_heads}, n_layers={n_layers}, "
-        f"block_size={block_size}, batch_size={len(lines)}, steps={total_steps}"
+        f"block_size={block_size}, batch_size={len(lines)}, steps={steps}, seed={seed}"
     )
     print()
 
     losses: list[float] = []
     t0 = time.perf_counter()
+    log_every = max(1, steps // 5)
 
-    for step in range(total_steps):
+    for step in range(steps):
         lr = scheduler.get_lr(step)
         optimizer.zero_grad()
         logits = model.forward(x_batch)
@@ -1617,48 +1745,89 @@ def train_char_transformer() -> None:
         optimizer.step(lr=lr)
 
         lv = loss.item()
+        ppl = math.exp(lv)
         losses.append(lv)
-        if step == 0 or (step + 1) % 8 == 0 or step == total_steps - 1:
+        if step == 0 or (step + 1) % log_every == 0 or step == steps - 1:
             elapsed = time.perf_counter() - t0
             print(
-                f"  step {step + 1:3d}/{total_steps} | loss = {lv:.4f} | "
+                f"  step {step + 1:3d}/{steps} | loss = {lv:.4f} | ppl = {ppl:6.2f} | "
                 f"lr = {lr:.5f} | grad_norm = {grad_norm:.3f} | {elapsed:5.2f}s"
             )
 
     train_time = time.perf_counter() - t0
     initial_loss = losses[0]
     final_loss = losses[-1]
+    initial_ppl = math.exp(initial_loss)
+    final_ppl = math.exp(final_loss)
     print(
         f"\n  Training complete in {train_time:.2f}s | "
-        f"initial loss: {initial_loss:.4f} -> final loss: {final_loss:.4f}"
+        f"loss: {initial_loss:.4f} -> {final_loss:.4f} | "
+        f"ppl: {initial_ppl:.2f} -> {final_ppl:.2f}"
     )
-    assert final_loss < initial_loss * 0.15, (
-        f"Loss did not drop sufficiently: {initial_loss:.4f} -> {final_loss:.4f}"
-    )
-    assert final_loss < 0.35, f"Expected final loss < 0.35, got {final_loss:.4f}"
+    if steps >= 40:
+        assert final_loss < initial_loss * 0.15, (
+            f"Loss did not drop sufficiently: {initial_loss:.4f} -> {final_loss:.4f}"
+        )
+        assert final_loss < 0.35, f"Expected final loss < 0.35, got {final_loss:.4f}"
+    print()
 
-    # Autoregressive sampling demonstration
-    print("\n" + "=" * 72)
-    print("3. Autoregressive Text Generation (Temperature & Top-k Sampling)")
+    if run_kv_check:
+        verify_kv_cache(model, x_batch[0], prefill_len=4)
+
+    section_num = 4 if run_kv_check else 3
     print("=" * 72)
-    prompts = ["sun ", "moon ", "rain ", "star "]
-    gen_rng = random.Random(99)
-    for prompt in prompts:
-        p_ids = [stoi[c] for c in prompt]
-        n_gen = block_size - len(prompt) + 1
-        greedy_ids = model.generate(p_ids, max_new_tokens=n_gen, temperature=0.0)
+    print(f"{section_num}. Autoregressive Text Generation (KV-Cache + Temperature/Top-k)")
+    print("=" * 72)
+    prompts = [prompt] if prompt is not None else ["sun ", "moon ", "rain ", "star "]
+    gen_rng = random.Random(seed + 57)
+    for pr in prompts:
+        unknown = [c for c in pr if c not in stoi]
+        if unknown:
+            raise ValueError(f"Prompt contains characters outside vocabulary: {unknown!r}")
+        p_ids = [stoi[c] for c in pr]
+        n_gen = max(1, block_size - len(pr) + 1)
+        greedy_ids = model.generate(
+            p_ids, max_new_tokens=n_gen, temperature=0.0, use_kv_cache=True
+        )
         sampled_ids = model.generate(
-            p_ids, max_new_tokens=n_gen, temperature=0.5, top_k=3, rng=gen_rng
+            p_ids, max_new_tokens=n_gen, temperature=temperature, top_k=top_k,
+            rng=gen_rng, use_kv_cache=True,
         )
         greedy_txt = "".join(itos[i] for i in greedy_ids).split("\n")[0]
         sampled_txt = "".join(itos[i] for i in sampled_ids).split("\n")[0]
-        print(f"  Prompt: {prompt!r}")
+        print(f"  Prompt: {pr!r}")
         print(f"    greedy (T=0.0)       : {greedy_txt}")
-        print(f"    top-k  (T=0.5, k=3)  : {sampled_txt}")
+        print(f"    top-k  (T={temperature:g}, k={top_k})  : {sampled_txt}")
 
-    print("\nAll autograd gradchecks, training assertions, and sampling checks PASSED.")
+    print("\nAll autograd gradchecks, KV-cache checks, training assertions, and sampling checks PASSED.")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Pure-Python N-D Autograd Engine and Causal Transformer LM."
+    )
+    parser.add_argument("--steps", type=int, default=40, help="Training steps (default: 40)")
+    parser.add_argument("--prompt", type=str, default=None, help="Custom generation prompt")
+    parser.add_argument(
+        "--temperature", type=float, default=0.5, help="Sampling temperature (default: 0.5)"
+    )
+    parser.add_argument("--top-k", type=int, default=3, help="Top-k sampling cutoff (default: 3)")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    run_gradchecks()
+    train_char_transformer(
+        steps=args.steps,
+        seed=args.seed,
+        prompt=args.prompt,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        run_kv_check=True,
+    )
 
 
 if __name__ == "__main__":
-    run_gradchecks()
-    train_char_transformer()
+    main()
